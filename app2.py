@@ -161,4 +161,108 @@ with tab3:
             ('r2', 'R² 对比 (越高越好)', max, '#2ecc71'),
             ('rmse', 'RMSE 对比 (越低越好)', min, '#e74c3c')
         ]:
-            s
+            st.markdown(f"### {title}")
+            vals = [R[n][key] for n in names]
+            fig, ax = plt.subplots(figsize=(8, 3))
+            bars = ax.bar(names, vals, color=color, alpha=0.8)
+            best_v = best_fn(vals)
+            for b, v in zip(bars, vals):
+                ax.text(b.get_x() + b.get_width()/2, v, f"{v:.3f}" if key == 'r2' else f"{v:.1f}",
+                        ha='center', va='bottom', fontsize=9)
+            ax.set_ylabel(key.upper())
+            ax.grid(axis='y', alpha=.3)
+            st.pyplot(fig); plt.close(fig)
+
+# Tab 4
+with tab4:
+    st.header("🔮 预测与逆向设计")
+    if 'results' not in st.session_state:
+        st.warning("⚠️ 请先在模型训练页完成训练")
+    else:
+        R = st.session_state['results']
+        best_name = min(R, key=lambda k: R[k]['rmse'])
+        best_model = R[best_name]['model']
+        st.caption(f"当前使用最佳模型: **{best_name}**")
+
+        sub_tab1, sub_tab2 = st.tabs(["正向预测", "逆向设计（推测成分）"])
+
+        # 正向预测
+        with sub_tab1:
+            st.subheader("输入成分预测屈服强度")
+            feats = st.session_state['feature_names']
+            vals = {}
+            cols = st.columns(4)
+            for i, f in enumerate(feats):
+                with cols[i % 4]:
+                    vals[f] = st.number_input(f"{disp(f)} (wt%)", min_value=0.0, max_value=100.0, value=0.1, step=0.01, key=f"fwd_{f}")
+            if st.button("🔮 预测屈服强度"):
+                X_in = pd.DataFrame([vals])[feats]
+                pred = best_model.predict(X_in)[0]
+                st.metric("预测屈服强度 (MPa)", f"{pred:.1f}")
+
+        # 逆向设计
+        with sub_tab2:
+            st.subheader("输入目标屈服强度推测成分")
+            default_elems = ['al', 'c', 'cr', 'mn', 'mo', 'ni', 'si']
+            available = [f for f in st.session_state['feature_names']]
+            selected = st.multiselect(
+                "勾选元素",
+                options=available,
+                default=[e for e in default_elems if e in available],
+                format_func=disp
+            )
+            if selected:
+                st.markdown("#### 🔧 元素边界 (wt%)")
+                bounds = {}
+                for f in selected:
+                    st.markdown(f"**{disp(f)}**")
+                    c1, c2 = st.columns(2)
+                    stat = st.session_state.get('feature_stats', pd.DataFrame()).get(f)
+                    data_max = float(stat['max']) if stat is not None and not pd.isna(stat['max']) and stat['max'] > 0 else 10.0
+                    max_limit = max(1.0, data_max * 1.2)
+                    default_min = 0.0
+                    default_max = min(1.0, max_limit)
+
+                    with c1:
+                        lo = st.number_input(
+                            f"{disp(f)} 最小 (wt%)",
+                            min_value=0.0,
+                            max_value=max_limit,
+                            value=default_min,
+                            step=0.01,
+                            key=f"min_{f}"
+                        )
+                    with c2:
+                        hi = st.number_input(
+                            f"{disp(f)} 最大 (wt%)",
+                            min_value=lo,
+                            max_value=max_limit,
+                            value=max(lo, default_max),
+                            step=0.01,
+                            key=f"max_{f}"
+                        )
+                    bounds[f] = (lo, hi)
+
+                st.markdown("---")
+                target_ys = st.number_input("目标屈服强度 (MPa)", min_value=100.0, max_value=3000.0, value=600.0, step=10.0)
+                n_samples = st.number_input("采样点数", min_value=100, max_value=10000, value=1000, step=100)
+
+                if st.button("🧬 开始逆向设计", type="primary"):
+                    sampler = qmc.LatinHypercube(d=len(selected), seed=seed)
+                    sample_unit = sampler.random(n=n_samples)
+                    l_bounds = [bounds[f][0] for f in selected]
+                    u_bounds = [bounds[f][1] for f in selected]
+                    samples = qmc.scale(sample_unit, l_bounds, u_bounds)
+
+                    X_cand = pd.DataFrame(samples, columns=selected)
+                    full_X = pd.DataFrame(0.0, index=range(n_samples), columns=st.session_state['feature_names'])
+                    for f in selected:
+                        full_X[f] = X_cand[f].values
+
+                    preds = best_model.predict(full_X)
+                    idx = np.argsort(np.abs(preds - target_ys))[:10]
+                    out_df = full_X.iloc[idx].copy()
+                    out_df.insert(0, "预测强度(MPa)", preds[idx])
+                    out_df = out_df[['预测强度(MPa)'] + selected]
+                    st.success("✅ 推荐成分方案（按接近目标强度排序）")
+                    st.dataframe(out_df.rename(columns={c: disp(c) for c in selected}), use_container_width=True)
